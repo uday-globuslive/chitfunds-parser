@@ -11,7 +11,7 @@ A multi-user FastAPI application for OCR-assisted chit-fund transaction records.
 - Tesseract OCR review workflow
 - Manual create and edit forms
 - Image downloads
-- CSV export
+- CSV export including shared-payment totals, participating chits, and notes
 - PostgreSQL database
 
 ## Start with Docker
@@ -29,3 +29,18 @@ A multi-user FastAPI application for OCR-assisted chit-fund transaction records.
 4. Run `uvicorn app.main:app --reload`.
 
 Install Tesseract locally and set `TESSERACT_CMD` if it is not found automatically.
+
+## Shared payments
+
+Select additional chits in **Also record for** when uploading an image. The review
+page shows the OCR combined payment total (editable if OCR missed or misread it)
+and a portion field for each selected chit. The remaining balance updates as you
+enter amounts. Saving requires all portions to match the total and updates the
+payment date, transaction ID, status, and allocations for all participating chits.
+Each chit counts only its own portion in recorded payments.
+
+CSV exports include a **Shared Payment** column such as
+`67480.00 paid for Chit 2 and Chit 3`, plus a **Notes** column for existing comments.
+Older uploads retain their existing notes; only new shared uploads have linked
+allocations and the combined-total field. On startup, existing PostgreSQL databases
+receive the new shared-payment columns automatically.

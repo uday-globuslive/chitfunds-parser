@@ -54,6 +54,8 @@ class Transaction(Base):
     notes = Column(Text, nullable=True)
     image_data = Column(LargeBinary, nullable=True)
     image_content_type = Column(String(100), nullable=True)
+    shared_payment_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    shared_payment_total = Column(Numeric(12, 2), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 

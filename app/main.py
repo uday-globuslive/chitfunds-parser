@@ -14,6 +14,8 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 from starlette.middleware.sessions import SessionMiddleware
+from PIL import UnidentifiedImageError
+from pytesseract import TesseractError
 
 load_dotenv()
 
@@ -41,6 +43,9 @@ def startup():
         connection.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS role VARCHAR(20) NOT NULL DEFAULT 'user'"))
         connection.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_approved INTEGER NOT NULL DEFAULT 0"))
         connection.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active INTEGER NOT NULL DEFAULT 1"))
+        connection.execute(text("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS shared_payment_id UUID"))
+        connection.execute(text("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS shared_payment_total NUMERIC(12, 2)"))
+        connection.execute(text("CREATE INDEX IF NOT EXISTS ix_transactions_shared_payment_id ON transactions (shared_payment_id)"))
     db = SessionLocal()
     try:
         email = os.getenv("DEFAULT_ADMIN_EMAIL", "admin@chitfunds.local").strip().lower()
@@ -144,6 +149,37 @@ def parse_decimal(value):
         return Decimal(value.replace(",", "").strip())
     except (InvalidOperation, AttributeError):
         return None
+
+
+def parse_payment_amount(value: str, label: str) -> Decimal:
+    amount = parse_decimal(value)
+    if (
+        amount is None
+        or not amount.is_finite()
+        or amount < 0
+        or amount > Decimal("9999999999.99")
+        or amount != amount.quantize(Decimal("0.01"))
+    ):
+        raise HTTPException(status_code=400, detail=f"{label} must be a non-negative amount with at most two decimal places")
+    return amount
+
+
+def shared_transactions(db: Session, transaction: Transaction, user: User) -> List[Transaction]:
+    if not transaction.shared_payment_id:
+        return []
+    return db.query(Transaction).join(Chit).filter(
+        Transaction.owner_id == user.id,
+        Transaction.shared_payment_id == transaction.shared_payment_id,
+    ).order_by(Chit.name.asc(), Transaction.id.asc()).all()
+
+
+def shared_payment_description(db: Session, transaction: Transaction, user: User) -> str:
+    shared = shared_transactions(db, transaction, user)
+    if not shared:
+        return ""
+    names = " and ".join(row.chit.name for row in shared)
+    total = transaction.shared_payment_total
+    return f"{total:.2f} paid for {names}" if total is not None else f"Shared payment for {names}; total needs review"
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -409,35 +445,26 @@ def upload_transaction(
 
     try:
         result = extract(image_bytes)
-    except Exception as exc:
-        result = {"text": "", "confidence": 0, "transaction_date": None, "amount_transferred": None, "transaction_id": None}
+    except (UnidentifiedImageError, OSError, TesseractError) as exc:
+        raise HTTPException(status_code=400, detail="OCR failed. Check the image and Tesseract installation, or add the payment manually.") from exc
 
-    selected_ids = [value for value in extra_chit_ids if value]
-    transaction = Transaction(
-        owner_id=user.id,
-        chit_id=chit.id,
-        transaction_date=result["transaction_date"],
-        amount_transferred=None if selected_ids else (Decimal(str(result["amount_transferred"])) if result["amount_transferred"] is not None else None),
-        transaction_id=result["transaction_id"],
-        status="needs_review",
-        source_file_name=file.filename,
-        ocr_text=result["text"],
-        ocr_confidence=Decimal(str(result["confidence"])),
-        image_data=image_bytes,
-        image_content_type=file.content_type,
-    )
-    db.add(transaction)
-
-    selected_ids = [value for value in extra_chit_ids if value]
-    for selected_id in selected_ids:
-        selected_chit = get_owned_chit(db, selected_id, user)
-        if selected_chit.id == chit.id:
+    selected_chits = [chit]
+    for selected_id in extra_chit_ids:
+        if not selected_id:
             continue
-        db.add(Transaction(
+        selected_chit = get_owned_chit(db, selected_id, user)
+        if all(selected_chit.id != existing.id for existing in selected_chits):
+            selected_chits.append(selected_chit)
+
+    payment_id = uuid.uuid4() if len(selected_chits) > 1 else None
+    amount = parse_payment_amount(str(result["amount_transferred"]), "OCR payment total") if result["amount_transferred"] is not None else None
+    transactions = []
+    for selected_chit in selected_chits:
+        transaction = Transaction(
             owner_id=user.id,
             chit_id=selected_chit.id,
             transaction_date=result["transaction_date"],
-            amount_transferred=None,
+            amount_transferred=None if payment_id else amount,
             transaction_id=result["transaction_id"],
             status="needs_review",
             source_file_name=file.filename,
@@ -445,10 +472,14 @@ def upload_transaction(
             ocr_confidence=Decimal(str(result["confidence"])),
             image_data=image_bytes,
             image_content_type=file.content_type,
-            notes="Shared screenshot. Enter this chit's portion of the combined payment.",
-        ))
+            shared_payment_id=payment_id,
+            shared_payment_total=amount if payment_id else None,
+        )
+        db.add(transaction)
+        transactions.append(transaction)
 
     db.commit()
+    transaction = transactions[0]
     db.refresh(transaction)
     return RedirectResponse(f"/transactions/{transaction.id}/edit", status_code=303)
 
@@ -460,12 +491,14 @@ def edit_transaction_page(request: Request, transaction_id: str, db: Session = D
     chit = get_owned_chit(db, str(transaction.chit_id), user)
     total_transactions = db.query(Transaction).filter(Transaction.chit_id == chit.id).count()
     total_chit_amount = chit.chit_amount * total_transactions
+    shared = shared_transactions(db, transaction, user)
     return templates.TemplateResponse("transaction_edit.html", {
         "request": request,
         "user": user,
         "chit": chit,
         "transaction": transaction,
         "total_chit_amount": total_chit_amount,
+        "shared_transactions": shared,
     })
 
 
@@ -478,14 +511,39 @@ def edit_transaction(
     transaction_id_value: str = Form("", alias="transaction_id"),
     status: str = Form("needs_review"),
     notes: str = Form(""),
+    shared_payment_total: str = Form(""),
+    split_transaction_ids: List[str] = Form([]),
+    split_amounts: List[str] = Form([]),
     db: Session = Depends(get_db),
 ):
     user = require_user(request, db)
     transaction = get_owned_transaction(db, transaction_id, user)
-    transaction.transaction_date = parse_date(transaction_date)
-    transaction.amount_transferred = parse_decimal(amount_transferred)
-    transaction.transaction_id = transaction_id_value.strip() or None
-    transaction.status = status if status in {"verified", "needs_review"} else "needs_review"
+    shared = shared_transactions(db, transaction, user)
+    if shared:
+        total = parse_payment_amount(shared_payment_total, "Combined payment total")
+        if total <= 0:
+            raise HTTPException(status_code=400, detail="Combined payment total must be positive")
+        if (
+            len(split_transaction_ids) != len(shared)
+            or len(split_amounts) != len(shared)
+            or set(split_transaction_ids) != {str(row.id) for row in shared}
+        ):
+            raise HTTPException(status_code=400, detail="Enter one amount for every chit in this shared payment")
+        amounts = {
+            row_id: parse_payment_amount(value, "Chit portion")
+            for row_id, value in zip(split_transaction_ids, split_amounts)
+        }
+        if sum(amounts.values(), Decimal("0")) != total:
+            raise HTTPException(status_code=400, detail="Chit portions must add up to the combined payment total")
+        for row in shared:
+            row.amount_transferred = amounts[str(row.id)]
+            row.shared_payment_total = total
+    else:
+        transaction.amount_transferred = parse_decimal(amount_transferred)
+    for row in shared or [transaction]:
+        row.transaction_date = parse_date(transaction_date)
+        row.transaction_id = transaction_id_value.strip() or None
+        row.status = status if status in {"verified", "needs_review"} else "needs_review"
     transaction.notes = notes.strip() or None
     db.commit()
     return RedirectResponse(f"/chits/{transaction.chit_id}", status_code=303)
@@ -523,7 +581,7 @@ def export_csv(request: Request, chit_id: str, db: Session = Depends(get_db)):
 
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["Transaction Date", "Amount Transferred", "Transaction ID", "Chit Amount", "Source File", "Status"])
+    writer.writerow(["Transaction Date", "Amount Transferred", "Transaction ID", "Chit Amount", "Source File", "Status", "Shared Payment", "Notes"])
     total_chit_amount = chit.chit_amount * len(transactions)
     total_amount_paid = sum((Decimal(str(transaction.amount_transferred)) for transaction in transactions if transaction.amount_transferred is not None), Decimal("0"))
     for transaction in transactions:
@@ -534,10 +592,12 @@ def export_csv(request: Request, chit_id: str, db: Session = Depends(get_db)):
             str(chit.chit_amount),
             transaction.source_file_name or "",
             transaction.status,
+            shared_payment_description(db, transaction, user),
+            transaction.notes or "",
         ])
     writer.writerow([])
-    writer.writerow(["TOTAL CHIT AMOUNT", "", "", str(total_chit_amount), "", ""])
-    writer.writerow(["TOTAL AMOUNT PAID", str(total_amount_paid), "", "", "", ""])
+    writer.writerow(["TOTAL CHIT AMOUNT", "", "", str(total_chit_amount), "", "", "", ""])
+    writer.writerow(["TOTAL AMOUNT PAID", str(total_amount_paid), "", "", "", "", "", ""])
 
     output.seek(0)
     return StreamingResponse(

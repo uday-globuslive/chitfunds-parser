@@ -15,12 +15,27 @@
   <article class="panel">
     <div class="review-totals">
       <div><span>Chit amount</span><strong>₹{{ "{:,.2f}".format(chit.chit_amount) }}</strong></div>
-      <div><span>Amount transferred</span><strong>{% if transaction.amount_transferred is not none %}₹{{ "{:,.2f}".format(transaction.amount_transferred) }}{% else %}Not extracted{% endif %}</strong></div>
+      <div><span>{{ "This chit's portion" if shared_transactions else "Amount transferred" }}</span><strong>{% if transaction.amount_transferred is not none %}₹{{ "{:,.2f}".format(transaction.amount_transferred) }}{% elif shared_transactions %}Not allocated{% else %}Not extracted{% endif %}</strong></div>
       <div><span>Total chit amount</span><strong>₹{{ "{:,.2f}".format(total_chit_amount) }}</strong></div>
     </div>
     <form class="form" method="post" action="/transactions/{{ transaction.id }}/edit">
       <label>Transaction date<input type="date" name="transaction_date" value="{{ transaction.transaction_date or '' }}"></label>
-      <label>Amount transferred<input type="number" name="amount_transferred" step="0.01" min="0" value="{{ transaction.amount_transferred or '' }}"></label>
+      {% if shared_transactions %}
+      <section id="payment-split">
+        <h2>Split shared payment</h2>
+        <p class="muted">Confirm the OCR total, then enter the portion for each chit. All portions must add up to the total. Saving updates all selected chits.</p>
+        <div class="form">
+          <label>Combined payment total<input id="payment-total" type="number" name="shared_payment_total" step="0.01" min="0.01" max="9999999999.99" value="{{ transaction.shared_payment_total if transaction.shared_payment_total is not none else '' }}" required></label>
+          {% for shared in shared_transactions %}
+          <input type="hidden" name="split_transaction_ids" value="{{ shared.id }}">
+          <label>{{ shared.chit.name }} portion<input type="number" name="split_amounts" step="0.01" min="0" max="9999999999.99" value="{{ shared.amount_transferred if shared.amount_transferred is not none else '' }}" required></label>
+          {% endfor %}
+          <p role="status" aria-live="polite">Remaining balance: <strong id="remaining-balance"></strong></p>
+        </div>
+      </section>
+      {% else %}
+      <label>Amount transferred<input type="number" name="amount_transferred" step="0.01" min="0" value="{{ transaction.amount_transferred if transaction.amount_transferred is not none else '' }}"></label>
+      {% endif %}
       <label>Transaction ID<input type="text" name="transaction_id" value="{{ transaction.transaction_id or '' }}"></label>
       <label>Status
         <select name="status"><option value="needs_review" {% if transaction.status == "needs_review" %}selected{% endif %}>Needs review</option><option value="verified" {% if transaction.status == "verified" %}selected{% endif %}>Verified</option></select>
@@ -32,4 +47,39 @@
     <form method="post" action="/transactions/{{ transaction.id }}/delete" onsubmit="return confirm('Delete this transaction?')"><button class="button danger" type="submit">Delete</button></form>
   </article>
 </section>
+{% endblock %}
+{% block scripts %}
+{% if shared_transactions %}
+<script>
+  const totalInput = document.getElementById("payment-total");
+  const portionInputs = [...document.querySelectorAll('input[name="split_amounts"]')];
+  const balanceOutput = document.getElementById("remaining-balance");
+
+  function cents(input) {
+    if (input.value === "" || !input.validity.valid) return null;
+    return Math.round(Number(input.value) * 100);
+  }
+
+  function updateBalance() {
+    portionInputs.forEach(input => input.setCustomValidity(""));
+    const total = cents(totalInput);
+    const portions = portionInputs.map(cents);
+    if (total === null) {
+      balanceOutput.textContent = "Enter the combined payment total";
+      return;
+    }
+    const remaining = total - portions.reduce((sum, amount) => sum + (amount ?? 0), 0);
+    balanceOutput.textContent = remaining < 0
+      ? `Over allocated by ₹${(-remaining / 100).toFixed(2)}`
+      : `₹${(remaining / 100).toFixed(2)}`;
+    if (remaining !== 0 && portions.every(amount => amount !== null)) {
+      portionInputs[portionInputs.length - 1].setCustomValidity("Chit portions must add up to the combined payment total.");
+    }
+  }
+
+  totalInput.addEventListener("input", updateBalance);
+  portionInputs.forEach(input => input.addEventListener("input", updateBalance));
+  updateBalance();
+</script>
+{% endif %}
 {% endblock %}

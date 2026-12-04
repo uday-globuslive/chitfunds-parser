@@ -1,7 +1,18 @@
 import pytest
+import csv
+import io
+from datetime import date
+from decimal import Decimal
 from types import SimpleNamespace
 
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
 from app import main
+from app.database import Base, get_db
+from app.models import Chit, Transaction, User
 from app.ocr import normalize_date
 
 
@@ -49,3 +60,203 @@ def test_delete_chit_deletes_owned_chit_and_redirects(monkeypatch):
     assert database.committed
     assert response.status_code == 303
     assert response.headers["location"] == "/dashboard"
+
+
+@pytest.fixture
+def payment_app(monkeypatch):
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    database = Session(engine)
+    user = User(email="test@example.test", display_name="Test", password_hash="unused", is_approved=1, is_active=1)
+    other_user = User(email="other@example.test", display_name="Other", password_hash="unused")
+    database.add_all([user, other_user])
+    database.flush()
+    chits = [Chit(owner_id=user.id, name=f"Chit {number}", chit_amount=Decimal("40000")) for number in range(1, 4)]
+    foreign_chit = Chit(owner_id=other_user.id, name="Other user's chit", chit_amount=Decimal("40000"))
+    database.add_all(chits + [foreign_chit])
+    database.commit()
+
+    def override_db():
+        yield database
+
+    monkeypatch.setattr(main, "require_user", lambda request, db: user)
+    monkeypatch.setattr(main, "extract", lambda image: {
+        "text": "Combined payment 67480.55",
+        "confidence": 90,
+        "transaction_date": date(2026, 4, 4),
+        "amount_transferred": Decimal("67480.55"),
+        "transaction_id": "SHARED123456",
+    })
+    main.app.dependency_overrides[get_db] = override_db
+    client = TestClient(main.app, follow_redirects=False)
+    try:
+        yield SimpleNamespace(client=client, db=database, user=user, chits=chits, foreign_chit=foreign_chit)
+    finally:
+        client.close()
+        main.app.dependency_overrides.pop(get_db, None)
+        database.close()
+        engine.dispose()
+
+
+def upload_payment(payment_app, extra_ids):
+    return payment_app.client.post(
+        f"/chits/{payment_app.chits[0].id}/upload",
+        data={"extra_chit_ids": extra_ids},
+        files={"file": ("payment.png", b"mock image", "image/png")},
+    )
+
+
+def split_form(rows, amounts, total="67480.55"):
+    return {
+        "shared_payment_total": total,
+        "split_transaction_ids": [str(row.id) for row in rows],
+        "split_amounts": amounts,
+        "transaction_date": "2026-04-05",
+        "transaction_id": "CONFIRMED123456",
+        "status": "verified",
+        "notes": "Shared screenshot reviewed",
+    }
+
+
+def test_shared_upload_reviews_and_saves_all_portions_and_exports_details(payment_app):
+    response = upload_payment(payment_app, [str(chit.id) for chit in payment_app.chits[1:]])
+    assert response.status_code == 303
+    rows = payment_app.db.query(Transaction).order_by(Transaction.chit_id).all()
+    assert len(rows) == 3
+    assert len({row.shared_payment_id for row in rows}) == 1
+    assert rows[0].shared_payment_id is not None
+    assert all(row.shared_payment_total == Decimal("67480.55") for row in rows)
+    review = payment_app.client.get(response.headers["location"])
+    assert review.status_code == 200
+    assert review.text.count('name="split_amounts" step=') == 3
+    assert 'value="67480.55"' in review.text
+    assert "Remaining balance:" in review.text
+    assert "updateBalance();" in review.text
+    assert all(chit.name in review.text for chit in payment_app.chits)
+
+    amounts = ["33140.25", "20000.10", "14340.20"]
+    saved = payment_app.client.post(response.headers["location"], data=split_form(rows, amounts))
+    assert saved.status_code == 303
+    payment_app.db.expire_all()
+    for row, amount in zip(rows, amounts):
+        assert row.amount_transferred == Decimal(amount)
+        assert row.transaction_date == date(2026, 4, 5)
+        assert row.transaction_id == "CONFIRMED123456"
+        assert row.status == "verified"
+        exported = payment_app.client.get(f"/chits/{row.chit_id}/export.csv")
+        records = list(csv.reader(io.StringIO(exported.text)))
+        assert records[0][-2:] == ["Shared Payment", "Notes"]
+        assert records[1][1] == amount
+        assert records[1][6].startswith("67480.55 paid for ")
+        assert all(chit.name in records[1][6] for chit in payment_app.chits)
+        assert records[-1][1] == amount
+        assert all(len(record) == 8 for record in records if record)
+
+    # Reopening any participating chit edits the same linked payment.
+    edited = payment_app.client.post(
+        f"/transactions/{rows[-1].id}/edit",
+        data=split_form(rows, ["33140.30", "20000.10", "14340.20"], total="67480.60"),
+    )
+    assert edited.status_code == 303
+    assert all(row.shared_payment_total == Decimal("67480.60") for row in rows)
+
+
+@pytest.mark.parametrize("amounts,total", [
+    (["33140.25", "34340.29"], "67480.55"),
+    (["33140.25", "34340.31"], "67480.55"),
+    (["", "67480.55"], "67480.55"),
+    (["-1", "67481.55"], "67480.55"),
+    (["NaN", "34340.30"], "67480.55"),
+    (["Infinity", "34340.30"], "67480.55"),
+    (["33140.251", "34340.299"], "67480.55"),
+    (["33140.25"], "67480.55"),
+    (["33140.25", "34340.30"], ""),
+    (["0", "0"], "0"),
+    (["10000000000", "0"], "10000000000"),
+])
+def test_invalid_shared_split_is_rejected_without_partial_changes(payment_app, amounts, total):
+    response = upload_payment(payment_app, [str(payment_app.chits[1].id)])
+    rows = payment_app.db.query(Transaction).all()
+    saved = payment_app.client.post(response.headers["location"], data=split_form(rows, amounts, total))
+    assert saved.status_code == 400
+    payment_app.db.expire_all()
+    assert all(row.amount_transferred is None for row in rows)
+    assert all(row.shared_payment_total == Decimal("67480.55") for row in rows)
+    assert all(row.transaction_id == "SHARED123456" for row in rows)
+
+
+def test_split_rejects_duplicate_or_unrelated_transaction_ids(payment_app):
+    response = upload_payment(payment_app, [str(payment_app.chits[1].id)])
+    rows = payment_app.db.query(Transaction).all()
+    data = split_form(rows, ["33140.25", "34340.30"])
+    for ids in ([str(rows[0].id)] * 2, [str(rows[0].id), str(payment_app.foreign_chit.id)]):
+        data["split_transaction_ids"] = ids
+        saved = payment_app.client.post(response.headers["location"], data=data)
+        assert saved.status_code == 400
+    assert all(row.amount_transferred is None for row in rows)
+
+
+def test_duplicate_selected_chits_do_not_duplicate_payment(payment_app):
+    selected_id = str(payment_app.chits[1].id)
+    response = upload_payment(payment_app, [selected_id, selected_id, str(payment_app.chits[0].id)])
+    assert response.status_code == 303
+    assert payment_app.db.query(Transaction).count() == 2
+
+
+def test_upload_rejects_other_users_chit_before_saving(payment_app):
+    response = upload_payment(payment_app, [str(payment_app.foreign_chit.id)])
+    assert response.status_code == 404
+    assert payment_app.db.query(Transaction).count() == 0
+
+
+def test_single_chit_upload_keeps_ocr_amount_and_normal_review(payment_app):
+    response = upload_payment(payment_app, [str(payment_app.chits[0].id)])
+    assert response.status_code == 303
+    transaction = payment_app.db.query(Transaction).one()
+    assert transaction.amount_transferred == Decimal("67480.55")
+    assert transaction.shared_payment_id is None
+    review = payment_app.client.get(response.headers["location"])
+    assert 'name="amount_transferred"' in review.text
+    assert 'name="split_amounts"' not in review.text
+    saved = payment_app.client.post(response.headers["location"], data={"amount_transferred": "0", "status": "verified"})
+    assert saved.status_code == 303
+    assert transaction.amount_transferred == Decimal("0")
+    assert 'name="amount_transferred" step="0.01" min="0" value="0.00"' in payment_app.client.get(response.headers["location"]).text
+
+
+def test_shared_upload_without_ocr_total_prompts_for_manual_total(payment_app, monkeypatch):
+    original_extract = main.extract
+    monkeypatch.setattr(main, "extract", lambda image: {**original_extract(image), "amount_transferred": None})
+    response = upload_payment(payment_app, [str(payment_app.chits[1].id)])
+    review = payment_app.client.get(response.headers["location"])
+    assert 'name="shared_payment_total"' in review.text
+    assert "Enter the combined payment total" in review.text
+    rows = payment_app.db.query(Transaction).all()
+    saved = payment_app.client.post(response.headers["location"], data=split_form(rows, ["33140.25", "34340.30"]))
+    assert saved.status_code == 303
+    assert all(row.shared_payment_total == Decimal("67480.55") for row in rows)
+
+
+def test_export_preserves_legacy_shared_notes(payment_app):
+    payment_app.db.add(Transaction(
+        owner_id=payment_app.user.id,
+        chit_id=payment_app.chits[0].id,
+        amount_transferred=Decimal("33140"),
+        notes="67480 paid for both chit2 and chit3, reviewed",
+    ))
+    payment_app.db.commit()
+    response = payment_app.client.get(f"/chits/{payment_app.chits[0].id}/export.csv")
+    records = list(csv.DictReader(io.StringIO(response.text)))
+    assert records[0]["Notes"] == "67480 paid for both chit2 and chit3, reviewed"
+    assert records[0]["Shared Payment"] == ""
+
+
+def test_ocr_failure_is_reported_without_saving_empty_transactions(payment_app, monkeypatch):
+    def fail_extract(image):
+        raise OSError("Tesseract not available")
+
+    monkeypatch.setattr(main, "extract", fail_extract)
+    response = upload_payment(payment_app, [str(payment_app.chits[1].id)])
+    assert response.status_code == 400
+    assert "OCR failed" in response.json()["detail"]
+    assert payment_app.db.query(Transaction).count() == 0
