@@ -251,6 +251,87 @@ def test_export_preserves_legacy_shared_notes(payment_app):
     assert records[0]["Shared Payment"] == ""
 
 
+def test_export_recognizes_legacy_shared_receipts_without_changing_records(payment_app):
+    rows = [
+        Transaction(
+            owner_id=payment_app.user.id,
+            chit_id=chit.id,
+            transaction_date=date(2026, 4, 4),
+            transaction_id=f"LEGACY{index}123456",
+            amount_transferred=amount,
+            image_data=b"same legacy receipt",
+            notes="Imported from existing CSV",
+            status="verified",
+        )
+        for index, (chit, amount) in enumerate(zip(payment_app.chits[:2], [Decimal("33140"), Decimal("34340")]))
+    ]
+    payment_app.db.add_all(rows)
+    payment_app.db.add(Transaction(
+        owner_id=payment_app.foreign_chit.owner_id,
+        chit_id=payment_app.foreign_chit.id,
+        transaction_date=date(2026, 4, 4),
+        transaction_id="LEGACY123456",
+        image_data=b"same legacy receipt",
+        amount_transferred=Decimal("999"),
+    ))
+    payment_app.db.commit()
+    for row in rows:
+        exported = payment_app.client.get(f"/chits/{row.chit_id}/export.csv")
+        records = list(csv.DictReader(io.StringIO(exported.text)))
+        assert records[0]["Shared Payment"] == "67480.00 paid for Chit 1 and Chit 2"
+        assert records[0]["Notes"] == "Imported from existing CSV"
+        assert Decimal(records[0]["Amount Transferred"]) == row.amount_transferred
+    payment_app.db.expire_all()
+    assert all(row.shared_payment_id is None and row.shared_payment_total is None for row in rows)
+    assert all(row.status == "verified" for row in rows)
+
+
+@pytest.mark.parametrize("duplicate_portion", [False, True])
+def test_export_does_not_guess_legacy_total_when_portions_are_incomplete_or_duplicated(payment_app, duplicate_portion):
+    second_amount = Decimal("34340") if duplicate_portion else None
+    for chit, amount in zip(payment_app.chits[:2], [Decimal("33140"), second_amount]):
+        payment_app.db.add(Transaction(
+            owner_id=payment_app.user.id,
+            chit_id=chit.id,
+            image_data=b"shared receipt",
+            amount_transferred=amount,
+        ))
+    if duplicate_portion:
+        payment_app.db.add(Transaction(
+            owner_id=payment_app.user.id,
+            chit_id=payment_app.chits[0].id,
+            image_data=b"shared receipt",
+            amount_transferred=Decimal("33140"),
+        ))
+    payment_app.db.commit()
+    exported = payment_app.client.get(f"/chits/{payment_app.chits[0].id}/export.csv")
+    records = list(csv.DictReader(io.StringIO(exported.text)))
+    assert records[0]["Shared Payment"] == "Shared payment for Chit 1 and Chit 2; total needs review"
+
+
+def test_export_does_not_classify_unrelated_legacy_records_as_shared(payment_app):
+    for chit, transaction_date, transaction_id, image in [
+        (payment_app.chits[0], date(2026, 4, 4), "Previous", b"first receipt"),
+        (payment_app.chits[1], date(2026, 4, 4), "Previous", b"second receipt"),
+        (payment_app.chits[0], date(2026, 5, 4), "LEGACY123456", None),
+        (payment_app.chits[1], date(2026, 6, 4), "LEGACY123456", None),
+    ]:
+        payment_app.db.add(Transaction(
+            owner_id=payment_app.user.id,
+            chit_id=chit.id,
+            transaction_date=transaction_date,
+            transaction_id=transaction_id,
+            image_data=image,
+            source_file_name="payment.png",
+            amount_transferred=Decimal("33140"),
+            notes="Previous chit payment adjusted",
+        ))
+    payment_app.db.commit()
+    exported = payment_app.client.get(f"/chits/{payment_app.chits[0].id}/export.csv")
+    records = list(csv.DictReader(io.StringIO(exported.text)))
+    assert all(row["Shared Payment"] == "" for row in records[:2])
+
+
 def test_ocr_failure_is_reported_without_saving_empty_transactions(payment_app, monkeypatch):
     def fail_extract(image):
         raise OSError("Tesseract not available")

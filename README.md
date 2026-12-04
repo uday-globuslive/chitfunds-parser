@@ -41,6 +41,12 @@ Each chit counts only its own portion in recorded payments.
 
 CSV exports include a **Shared Payment** column such as
 `67480.00 paid for Chit 2 and Chit 3`, plus a **Notes** column for existing comments.
-Older uploads retain their existing notes; only new shared uploads have linked
-allocations and the combined-total field. On startup, existing PostgreSQL databases
-receive the new shared-payment columns automatically.
+For older records, exports recognize the exact same stored image across multiple
+chits in the same account. The combined total is the sum of the recorded portions;
+missing portions or duplicate records for a chit are marked **total needs review**
+instead of guessing a total. Matching filenames or transaction IDs alone are not
+used. Existing amounts and notes are unchanged.
+
+Only new shared uploads have linked allocations and the combined-total field.
+On startup, existing PostgreSQL databases receive the new shared-payment columns
+automatically.

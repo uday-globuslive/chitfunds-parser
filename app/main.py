@@ -175,10 +175,24 @@ def shared_transactions(db: Session, transaction: Transaction, user: User) -> Li
 
 def shared_payment_description(db: Session, transaction: Transaction, user: User) -> str:
     shared = shared_transactions(db, transaction, user)
-    if not shared:
-        return ""
-    names = " and ".join(row.chit.name for row in shared)
     total = transaction.shared_payment_total
+    if not shared:
+        if not transaction.image_data:
+            return ""
+        shared = db.query(Transaction).join(Chit).filter(
+            Transaction.owner_id == user.id,
+            Transaction.shared_payment_id.is_(None),
+            Transaction.image_data == transaction.image_data,
+        ).order_by(Chit.name.asc(), Transaction.id.asc()).all()
+        chit_ids = {row.chit_id for row in shared}
+        if len(chit_ids) < 2:
+            return ""
+        total = (
+            sum((row.amount_transferred for row in shared), Decimal("0"))
+            if len(chit_ids) == len(shared) and all(row.amount_transferred is not None for row in shared)
+            else None
+        )
+    names = " and ".join(dict((row.chit_id, row.chit.name) for row in shared).values())
     return f"{total:.2f} paid for {names}" if total is not None else f"Shared payment for {names}; total needs review"
 
 
